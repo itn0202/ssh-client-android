@@ -1,0 +1,70 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build APK
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          PLATFORM_JAR=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)/android.jar
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+
+          rm -rf build out
+          mkdir -p build/gen build/obj build/dex out
+
+          "$BT/aapt2" compile --dir res -o build/res.zip
+          "$BT/aapt2" link -o build/base.apk -I "$PLATFORM_JAR" \
+            --manifest AndroidManifest.xml --java build/gen \
+            --auto-add-overlay build/res.zip
+
+          LIBS=""
+          JARS=""
+          if [ -d libs ]; then
+            for j in $(find libs -name '*.jar'); do
+              LIBS="$LIBS:$j"
+              JARS="$JARS $j"
+            done
+          fi
+
+          find src build/gen -name '*.java' > build/sources.txt
+          javac -source 1.8 -target 1.8 -encoding UTF-8 \
+            -classpath "$PLATFORM_JAR$LIBS" -d build/obj @build/sources.txt
+
+          CLASS_FILES=$(find build/obj -name '*.class')
+          "$BT/d8" --lib "$PLATFORM_JAR" --output build/dex $CLASS_FILES $JARS
+
+          (cd build/dex && zip -r ../base.apk classes*.dex)
+          if [ -d assets ]; then
+            zip -r build/base.apk assets
+          fi
+
+          keytool -genkeypair -v -keystore build/debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BT/zipalign" -f -p 4 build/base.apk build/aligned.apk
+          "$BT/apksigner" sign --ks build/debug.keystore \
+            --ks-pass pass:android --key-pass pass:android \
+            --out "out/${{ github.event.repository.name }}.apk" build/aligned.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.repository.name }}-apk
+          path: out/*.apk
